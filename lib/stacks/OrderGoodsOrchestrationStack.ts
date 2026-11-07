@@ -138,6 +138,16 @@ export class OrderGoodsOrchestrationStack extends Stack {
           },
         },
         ResultPath: "$.taskResult",
+        // Transient ECS control-plane 500s (seen 2026-11-06) otherwise fail the whole
+        // vendor order. Kept to 2 retries so a rare mid-poll error can't spawn many bots.
+        Retry: [
+          {
+            ErrorEquals: ["ECS.ServerException"],
+            IntervalSeconds: 10,
+            MaxAttempts: 2,
+            BackoffRate: 2,
+          },
+        ],
       },
     });
 
