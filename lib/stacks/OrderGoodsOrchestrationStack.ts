@@ -47,7 +47,7 @@ export class OrderGoodsOrchestrationStack extends Stack {
     resultProcessorLambda.addToRolePolicy(
       new PolicyStatement({
         effect: Effect.ALLOW,
-        actions: ["logs:GetLogEvents"],
+        actions: ["logs:GetLogEvents", "logs:FilterLogEvents"],
         resources: [`arn:aws:logs:*:*:log-group:/ecs/order-goods-*:*`],
       }),
     );
@@ -160,6 +160,14 @@ export class OrderGoodsOrchestrationStack extends Stack {
       }),
       resultPath: "$.resultProcessorOutput",
       payloadResponseOnly: true,
+    });
+
+    // The bot's final log line can lag the CloudWatch read; retry before failing the order.
+    processResult.addRetry({
+      errors: ["ResultNotFoundError"],
+      interval: Duration.seconds(10),
+      maxAttempts: 2,
+      backoffRate: 2,
     });
 
     const sendSuccessNotification = new tasks.LambdaInvoke(this, "SendSuccessNotification", {

@@ -116,12 +116,12 @@ describe("OrderGoodsOrchestrationStack", () => {
       });
     });
 
-    test("grants logs:GetLogEvents for ECS log groups", () => {
+    test("grants logs:GetLogEvents and FilterLogEvents for ECS log groups", () => {
       template.hasResourceProperties("AWS::IAM::Policy", {
         PolicyDocument: {
           Statement: Match.arrayWith([
             Match.objectLike({
-              Action: "logs:GetLogEvents",
+              Action: Match.arrayEquals(["logs:GetLogEvents", "logs:FilterLogEvents"]),
               Effect: "Allow",
               Resource: Match.stringLikeRegexp("/ecs/order-goods-"),
             }),
@@ -151,6 +151,15 @@ describe("OrderGoodsOrchestrationStack", () => {
       const def = JSON.stringify(Object.values(machines)[0].Properties.DefinitionString);
       expect(def).toContain("ECS.ServerException");
       expect(def).toContain('\\"MaxAttempts\\":2');
+    });
+
+    test("retries ProcessResult on ResultNotFoundError after the Lambda-error retries", () => {
+      const machines = template.findResources("AWS::StepFunctions::StateMachine");
+      const def = JSON.stringify(Object.values(machines)[0].Properties.DefinitionString);
+      expect(def).toContain(
+        '\\"Lambda.SdkClientException\\"],\\"IntervalSeconds\\":2,\\"MaxAttempts\\":6,\\"BackoffRate\\":2},' +
+          '{\\"ErrorEquals\\":[\\"ResultNotFoundError\\"],\\"IntervalSeconds\\":10,\\"MaxAttempts\\":2,\\"BackoffRate\\":2}]',
+      );
     });
 
     test("has tracing enabled", () => {
