@@ -155,11 +155,28 @@ describe("OrderGoodsOrchestrationStack", () => {
 
     test("retries ProcessResult on ResultNotFoundError after the Lambda-error retries", () => {
       const machines = template.findResources("AWS::StepFunctions::StateMachine");
-      const def = JSON.stringify(Object.values(machines)[0].Properties.DefinitionString);
-      expect(def).toContain(
-        '\\"Lambda.SdkClientException\\"],\\"IntervalSeconds\\":2,\\"MaxAttempts\\":6,\\"BackoffRate\\":2},' +
-          '{\\"ErrorEquals\\":[\\"ResultNotFoundError\\"],\\"IntervalSeconds\\":10,\\"MaxAttempts\\":2,\\"BackoffRate\\":2}]',
-      );
+      const rendered = Object.values(machines)[0].Properties.DefinitionString;
+      // The definition is an Fn::Join of string fragments and refs; refs become placeholders.
+      const joined: string = rendered["Fn::Join"][1]
+        .map((part: unknown) => (typeof part === "string" ? part : "REF"))
+        .join("");
+      const retry = JSON.parse(joined).States.ProcessResult.Retry;
+
+      expect(retry).toHaveLength(2);
+      expect(retry[0].ErrorEquals).toContain("Lambda.ServiceException");
+      expect(retry[1]).toEqual({
+        ErrorEquals: ["ResultNotFoundError"],
+        IntervalSeconds: 10,
+        MaxAttempts: 2,
+        BackoffRate: 2,
+      });
+    });
+
+    test("gives the ResultProcessor Lambda 60s so a miss throws before the timeout", () => {
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: Match.stringLikeRegexp("ResultProcessor"),
+        Timeout: 60,
+      });
     });
 
     test("has tracing enabled", () => {

@@ -40,7 +40,9 @@ export class OrderGoodsOrchestrationStack extends Stack {
       entry: join(lambdaDir, "resultProcessor.ts"),
       handler: "handler",
       runtime: Runtime.NODEJS_22_X,
-      timeout: Duration.seconds(30),
+      // Headroom for tail re-reads plus the FilterLogEvents fallback, so a miss throws
+      // ResultNotFoundError (retryable) instead of Sandbox.Timedout.
+      timeout: Duration.seconds(60),
       bundling: { forceDockerBundling: false },
     });
 

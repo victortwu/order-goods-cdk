@@ -14,15 +14,32 @@ const input: ResultProcessorInput = {
   containerName: "bot",
 };
 
-const result = { orderId: "o-1", status: "success", timestamp: "2026-11-20T19:30:37Z" };
+// Shape of the bot's final stdout line (order-goods-rd-order-bot src/cli.ts).
+const result = {
+  orderId: "o-1",
+  status: "success",
+  timestamp: "2026-11-20T19:30:37Z",
+  itemsAdded: [{ productName: "Secret Item", qty: 2, unitType: "case" }],
+  itemsNotAdded: [],
+};
+// Progress line from the bot logger: has orderId and timestamp, but is not the final result.
+const progress = {
+  timestamp: "2026-11-20T19:30:01Z",
+  level: "info",
+  orderId: "o-1",
+  status: "running",
+};
 const withResult = { events: [{ message: "starting" }, { message: JSON.stringify(result) }] };
 const withoutResult = { events: [{ message: "still running" }] };
 
 const commandNames = () => mockSend.mock.calls.map(([command]) => command.constructor.name);
 
+let remainingMs = 60000;
+const lambdaContext = { getRemainingTimeInMillis: () => remainingMs };
+
 // Runs the handler to completion, advancing the retry sleeps between tail reads.
 const runHandler = async () => {
-  const promise = handler(input);
+  const promise = handler(input, lambdaContext);
   const settled = promise.then(
     (value) => ({ value }),
     (error) => ({ error }),
@@ -33,13 +50,19 @@ const runHandler = async () => {
   return outcome.value;
 };
 
+let logSpy: jest.SpyInstance;
+const loggedPaths = () => logSpy.mock.calls.map(([line]) => JSON.parse(line).path);
+
 describe("resultProcessor handler", () => {
   beforeEach(() => {
     jest.useFakeTimers();
     mockSend.mockReset();
+    remainingMs = 60000;
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
   });
 
   afterEach(() => {
+    logSpy.mockRestore();
     jest.useRealTimers();
   });
 
@@ -108,11 +131,98 @@ describe("resultProcessor handler", () => {
     await expect(runHandler()).rejects.toThrow("ThrottlingException");
   });
 
-  test("skips a malformed last line and returns the latest valid result", async () => {
+  test("skips malformed and progress lines after the final result", async () => {
     mockSend.mockResolvedValueOnce({
-      events: [{ message: JSON.stringify(result) }, { message: '{"orderId":' }],
+      events: [
+        { message: JSON.stringify(result) },
+        { message: JSON.stringify(progress) },
+        { message: '{"orderId":' },
+      ],
     });
 
     await expect(runHandler()).resolves.toEqual(result);
+  });
+
+  test.each([
+    ["a line missing timestamp", { ...result, timestamp: undefined }],
+    ["an unknown status", { ...result, status: "running" }],
+    ["a line without item arrays", { orderId: "o-1", status: "success", timestamp: "t" }],
+  ])("rejects %s", async (_name, line) => {
+    mockSend.mockResolvedValue({ events: [{ message: JSON.stringify(line) }] });
+
+    await expect(runHandler()).rejects.toBeInstanceOf(ResultNotFoundError);
+  });
+
+  test("waits 2s between tail reads", async () => {
+    mockSend.mockResolvedValueOnce(withoutResult).mockResolvedValueOnce(withResult);
+
+    const promise = handler(input, lambdaContext);
+    await jest.advanceTimersByTimeAsync(1999);
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(promise).resolves.toEqual(result);
+    expect(mockSend).toHaveBeenCalledTimes(2);
+  });
+
+  test("falls back to filter, pages through, and finds nothing", async () => {
+    mockSend
+      .mockResolvedValueOnce(withoutResult)
+      .mockResolvedValueOnce(withoutResult)
+      .mockResolvedValueOnce(withoutResult)
+      .mockResolvedValueOnce({ events: [], nextToken: "p2" })
+      .mockResolvedValueOnce({ events: [{ message: JSON.stringify(progress) }] });
+
+    await expect(runHandler()).rejects.toBeInstanceOf(ResultNotFoundError);
+    expect(commandNames().filter((n) => n === "FilterLogEventsCommand")).toHaveLength(2);
+  });
+
+  test("caps filter pagination by page count", async () => {
+    mockSend.mockImplementation(async (command) =>
+      command.constructor.name === "FilterLogEventsCommand"
+        ? { events: [], nextToken: "more" }
+        : withoutResult,
+    );
+
+    await expect(runHandler()).rejects.toBeInstanceOf(ResultNotFoundError);
+    expect(commandNames().filter((n) => n === "FilterLogEventsCommand")).toHaveLength(20);
+  });
+
+  test("stops paging and skips sleeps when the Lambda time budget is nearly spent", async () => {
+    remainingMs = 5000;
+    mockSend.mockImplementation(async (command) =>
+      command.constructor.name === "FilterLogEventsCommand"
+        ? { events: [], nextToken: "more" }
+        : withoutResult,
+    );
+
+    await expect(runHandler()).rejects.toBeInstanceOf(ResultNotFoundError);
+    expect(commandNames()).toEqual(["GetLogEventsCommand", "FilterLogEventsCommand"]);
+  });
+
+  test("logs which path produced the result without payload contents", async () => {
+    mockSend.mockResolvedValueOnce(withoutResult).mockResolvedValueOnce(withResult);
+    await runHandler();
+    expect(loggedPaths()).toEqual(["tail"]);
+    expect(JSON.parse(logSpy.mock.calls[0][0])).toMatchObject({ attempt: 2 });
+
+    logSpy.mockClear();
+    mockSend.mockReset();
+    mockSend.mockResolvedValue(withoutResult);
+    await runHandler().catch(() => undefined);
+    expect(loggedPaths()).toEqual(["not_found"]);
+
+    const all = logSpy.mock.calls.map(([line]) => line).join("");
+    expect(all).not.toContain("Secret Item");
+    expect(all).not.toContain("o-1");
+  });
+
+  test("logs the filter fallback path", async () => {
+    mockSend
+      .mockResolvedValueOnce(withoutResult)
+      .mockResolvedValueOnce(withoutResult)
+      .mockResolvedValueOnce(withoutResult)
+      .mockResolvedValueOnce(withResult);
+    await runHandler();
+    expect(loggedPaths()).toEqual(["filter_fallback"]);
   });
 });
