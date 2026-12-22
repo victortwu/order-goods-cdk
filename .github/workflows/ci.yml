@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      CDK_DEFAULT_ACCOUNT: "123456789012"
+      CDK_DEFAULT_REGION: us-west-2
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Prettier
+        run: npx prettier --check .
+
+      - name: Unit tests
+        run: npx jest --ci
+
+      # The frontend stack bundles ../order-goods-react-spa/dist, which CI does not build.
+      - name: Stub SPA build output
+        run: mkdir -p ../order-goods-react-spa/dist
+
+      - name: Synth
+        run: npx cdk synth --quiet
